@@ -54,6 +54,58 @@ Board IP in the reference deployment: `192.168.3.129` (DHCP on the home
 LAN). The serial console (`cu.usbserial*` on the Mac) is **ground truth** for
 boot problems — see troubleshooting.
 
+### Prebuilt application updates (existing installations)
+
+`firmware/prebuilt/p4browser.bin` is the latest **application-only** image. Its
+`SHA256` sidecar contains the expected SHA-256 digest; `VERSION` records the build
+date, byte count and feature summary. It does not contain per-device NVS
+credentials. Verify before uploading:
+
+```sh
+cd firmware/prebuilt
+# Linux; on macOS replace sha256sum with shasum -a 256
+sha256sum p4browser.bin
+cat SHA256
+curl --fail --max-time 300 -X POST --data-binary @p4browser.bin http://<board-ip>/ota
+```
+
+Compare the digest outputs before uploading. `/ota` writes the inactive slot,
+verifies the image and changes the boot selection only after a complete upload.
+It preserves Wi-Fi and renderer settings. This path requires an already-running
+p4browser with the repository's A/B partition layout; a blank device needs the
+full first-flash build artifacts listed above. USB recovery can write the app
+only to the active slot, but first determine that slot from the boot log or OTA
+metadata—do not assume it is always `0x10000`.
+
+After an update, verify `GET /boot`, `/bootlog`, and `/state`. The console hands
+over only after the first successful JPEG decode; a single initial connection
+failure before DHCP completes is expected and is not a reboot loop.
+
+### Firmware regression checks
+
+From `firmware/`:
+
+```sh
+python3 tools/test_wifi_recovery.py
+python3 tools/test_boot_config_contract.py
+cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -DBOOT_STATUS_HOST_TEST -Imain \
+  tools/test_boot_status.c main/boot_status.c -o /tmp/p4browser-boot-status-test
+/tmp/p4browser-boot-status-test
+```
+
+The Python tests check source-ordering contracts; they are **not** a substitute
+for real Wi-Fi tests. The native C test exercises the actual boot-log buffer:
+timestamps, control-character sanitization, rolling rows, small destination
+buffers, long-line truncation and history freeze at video handoff. On hosts
+whose `/tmp` is noexec, choose an executable output directory instead.
+
+Hardware acceptance: a normal reboot reconnects and decodes frames; a boot with
+the renderer unavailable keeps console status visible, opens configuration after
+the grace period, then automatically returns to video when the renderer is
+restored. Compare `/boot` across a dashboard reload to ensure it does not reboot.
+A human must confirm LCD readability and touch behavior.
+
 ## Renderer
 
 ### Setup
@@ -83,7 +135,8 @@ mkdir -p ~/.config/systemd/user
 cp renderer/systemd/nas-renderer.service ~/.config/systemd/user/
 # edit: ExecStart path, PIN_URL, RENDERER_LOG
 systemctl --user daemon-reload
-systemctl --user enable --now nas-renderer
+systemctl --user enable nas-renderer
+systemctl --user start nas-renderer
 ```
 
 **DSM notes (hard-won):**
@@ -166,5 +219,5 @@ journalctl --user -u pi-renderer -f    # renderer + watchdog logs
 ## Operational endpoints (board, port 80)
 
 `/state` · `/health` · `/config` (POST) · `/url?u=` (local-mode nav) ·
-`/brightness?level=` · `/screen?cfg=0|1` · `/reboot` · `/factory` · `/fill`
+`/brightness?level=` · `/screen?cfg=0|1` · `/boot` · `/bootlog` · `/reboot` · `/factory` · `/ota` (POST) · `/fill`
 (panel fill test) — see `architecture.md` §Control & diagnostics.

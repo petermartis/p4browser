@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "browser.c" "remote.c" "settings.c"
+idf_component_register(SRCS "main.c" "browser.c" "remote.c" "settings.c" "boot_status.c"
                         EMBED_FILES "c6_fw_2_12_12.bin"
                         INCLUDE_DIRS "."
                         REQUIRES driver esp_driver_i2c esp_wifi esp_wifi_remote esp_hosted esp_netif esp_event

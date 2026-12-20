@@ -11,6 +11,8 @@ use OpenCV stills + a human instead).
 |---|---|---|
 | Board serial console (CH340 on the Mac) | Boot logs, task state, frame counters — **ground truth** | Need a serial reader (`pyserial` in a venv); the console is chatty, capture with a timeout |
 | `GET /state` (board:80) | Remote client, frame age, touch gesture detector | `frame_age` growing = no frames arriving; see `firmware.md` §/state |
+| LCD boot console / `GET /bootlog` | Latest 28 timestamped startup milestones, retained after video starts | Current boot only; early ROM logs still require UART |
+| `GET /boot` | Reset reason and persisted total boot counter | Compare successive readings; the total is not a consecutive-crash counter |
 | `RENDERER_LOG` (NAS) | `cap=` per-frame stats, `[TOUCH-IN]` CDP costs, PING lines, self-heal, watchdog | DSM `journalctl --user` is unreadable for user services — the file log is the only reliable one |
 | RTSP camera still (OpenCV) | What the physical panel shows | Frame is often cropped (panel edges outside FOV); crop + upscale the region of interest; don't trust the vision model on this screen |
 
@@ -76,6 +78,60 @@ Brief C6 re-init on boot can drop the STA for a few seconds; the board
 recovers (watch `/state` come back). Persistent drop: check the embedded C6
 firmware version matches `esp_hosted` (2.12.12 ↔ `c6_fw_2_12_12.bin`).
 
+### Reboots every ~28 seconds while Wi-Fi never connects
+
+Capture at least 60 seconds of UART output at **115200 baud** before resetting
+or changing credentials. The confirmed firmware failure signature is:
+
+```text
+STA disconnected: reason=2
+... C6 re-init ...
+assert failed: netif_add ... (netif already added)
+Rebooting...
+```
+
+This is a **host-side network-interface lifecycle bug**, not a renderer crash.
+A disconnected interface can be DOWN but still registered with lwIP. The old
+recovery stopped Wi-Fi, immediately removed hosted RPC event producers, then
+restarted the C6 while retaining that registration. A lost/pending STOP event
+followed by another START attempted to add the same interface again.
+
+Current recovery attempts `esp_wifi_stop()` and `esp_wifi_deinit()`, deinitializes
+hosted event producers, acknowledges a queue barrier on the default event loop,
+and explicitly calls `esp_netif_action_stop()` on retained Wi-Fi interfaces
+before initializing the next generation. The STA handle stays valid for remote
+clients. A barrier timeout refuses the new generation; it does not bypass the
+lwIP assertion. Do not patch lwIP to suppress the assertion, or condition cleanup
+only on whether the interface is UP.
+
+### Wi-Fi authentication fails although the SSID is unchanged
+
+Check visibility, actual security and selected BSSID rather than assuming a
+changed password. The ESP-IDF reason codes are:
+
+- **2:** authentication expired.
+- **202:** authentication failed/rejected.
+- **211:** no AP satisfying the configured authentication-mode threshold.
+
+Older firmware printed an incorrect reason-code legend. It also raised the
+minimum security threshold on each retry: WPA2 → WPA2/WPA3 → WPA3. That excludes
+a WPA2-only AP; it does not negotiate a better connection. All current retries
+retain a WPA2 minimum. Scanning now happens **after** STA_START; scanning a
+stopped driver returned 12290 (`ESP_ERR_WIFI_NOT_STARTED`), which was previously
+mistaken for evidence of a wedged C6.
+
+The P4's saved settings are authoritative, applied to C6 RAM, and read back for
+an equality check without logging credential values. A scan collects matching
+APs in signal order. Retries explicitly select a visible BSSID/channel and try
+alternatives rather than repeatedly relying on the same automatic choice.
+
+In hardware testing, unpinned attempts repeatedly returned 2/202 while explicit
+selection of a strong WPA2 AP connected with the **unchanged saved credentials**.
+This narrows the original failure to AP selection/configuration; it does not
+prove why a particular AP rejected authentication. Identifying that requires an
+AP-side log or a controlled A/B test. Preserve NVS and do not factory-reset or
+change router security merely because one ESP cannot authenticate.
+
 ### Board black/garbled after a NAS reboot; config screen never appears
 
 The board froze on its last frame when the NAS rebooted and, after a power
@@ -83,7 +139,8 @@ cycle, showed only a black screen or a few overlapping lines of boot text.
 Three independent things, in the order to check:
 
 1. **The renderer (or its boot autostart) is down.** The board retries the
-   renderer forever, and with no frame the panel is a gated black screen.
+   renderer forever. Older firmware gated the panel black before receiving a
+   frame; current firmware keeps the live boot console visible.
    `ps -eo pid,lstart,args | grep '[r]enderer.js'` and compare the start time
    to `uptime -s`. If the renderer started long after boot (when someone
    started it by hand), the boot autostart didn't fire.
@@ -127,12 +184,13 @@ Three independent things, in the order to check:
    while the config screen is up the receive loop still counts frames but skips
    decoding, so a decoded-count would never detect recovery.
 
-3. **The transient pre-remote boot screen overlapped.** The panel is **portrait
-   800×1280**; local labels laid out at top-left in 1280-wide landscape
-   coordinates stack on top of one another after the 90° rotation — reading as
-   "black with overlapping strings". Keep the boot status a single
-   **centre-aligned** line and start every debug label (URL bar, tap counter,
-   test button) hidden.
+3. **The boot splash overlapped.** Physical panel dimensions are portrait
+   800×1280, but LVGL uses **logical landscape 1280×800** coordinates after
+   rotation. Independent centred title/body blocks overlapped. Current firmware
+   uses a single full-screen flex column: header, 28-row monospace boot log,
+   footer. Legacy/debug objects stay hidden. The console remains visible until
+   the first JPEG **decodes successfully**, not merely until buffers allocate.
+   See [firmware.md](firmware.md#boot-console-and-video-handoff).
 
 ### Board IP unknown / unreachable
 It is DHCP on the home LAN. Reference deployment: `192.168.3.129`. If the

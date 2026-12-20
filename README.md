@@ -36,11 +36,13 @@ wall display.
 
 ## Quick start
 
-> **No ESP-IDF toolchain?** Flash the prebuilt image in
-> [`firmware/prebuilt/p4browser.bin`](firmware/prebuilt/p4browser.bin) with the
-> `esptool` command below (check `firmware/prebuilt/SHA256` first). Once a board
-> is up, later firmware updates ship over the LAN: `curl -X POST
-> --data-binary @p4browser.bin http://<board>/ota`.
+> **Updating an existing installation?** Download the latest
+> [`firmware/prebuilt/p4browser.bin`](firmware/prebuilt/p4browser.bin), verify it
+> against `firmware/prebuilt/SHA256`, then upload it over the LAN:
+> `curl --fail -X POST --data-binary @p4browser.bin http://<board>/ota`.
+> This is an **application-only** image, not a complete first-flash bundle.
+> A blank board also needs the bootloader, partition table and initial OTA data
+> produced by the build below. See [build & flash](docs/build-and-flash.md).
 
 **Firmware** (build on any machine with ESP-IDF 5.5; this project was built
 on a Synology NAS):
@@ -84,7 +86,15 @@ Full instructions: [`docs/build-and-flash.md`](docs/build-and-flash.md).
 The board and renderer are built to survive a renderer host (or the whole NAS)
 rebooting underneath them:
 
-- **Boot config fallback.** If no frame reaches the board within ~30 s of boot,
+- **Live boot console.** A landscape, monospace terminal shows timestamped
+  display/touch, C6 firmware, Wi-Fi/AP selection, DHCP and renderer status. It
+  stays visible until the first JPEG decodes successfully; the latest 28 lines
+  remain available at `http://<board>/bootlog`.
+- **Wi-Fi recovery without a panic loop.** Recovery drains old network events
+  and stops the retained network interface before restarting the C6. Retries
+  keep WPA2 compatibility and select visible APs instead of repeatedly using an
+  unsuccessful automatic choice. Saved credentials are preserved.
+- **Boot config fallback.** If no frame reaches the board within ~30 s of remote initialization,
   it shows the config screen with the right instruction (no Wi-Fi → set SSID;
   Wi-Fi but no stream → check the renderer host/port) instead of a black panel,
   and resumes video the instant frames return. See

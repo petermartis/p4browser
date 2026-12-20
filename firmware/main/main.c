@@ -42,6 +42,7 @@
 /* --- C6 WiFi (esp_hosted 2.12.12 over SDIO) + captive portal --- */
 #include "esp_hosted.h"
 #include "esp_wifi.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_event.h"
 #include <stdio.h>
@@ -53,6 +54,7 @@
 #include "esp_ota_ops.h"   /* app OTA: POST /ota streams a new image to the other slot */
 #include "driver/ledc.h"
 #include "settings.h"
+#include "boot_status.h"
 
 /* --- v3: LVGL browser UI --- */
 #include "lvgl.h"
@@ -345,22 +347,59 @@ static SemaphoreHandle_t s_c6_mutex = NULL;
 static volatile bool s_c6_reinit_req = false;
 static bool s_portal_started = false;
 
-/* Full C6 + WiFi stack re-init. Call only from c6_wifi_task. Re-flashes the
- * hosted link and re-inits the (proxied) WiFi driver so a wedged C6 self-heals.
- * The STA netif + event handlers survive; bringup_sta() reapplies the config
- * and reconnects afterwards. */
+ESP_EVENT_DEFINE_BASE(P4_WIFI_RECOVERY_EVENT);
+static SemaphoreHandle_t s_wifi_event_barrier;
+static bool s_hosted_running = true;
+
+static void wifi_event_barrier_cb(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)base; (void)id; (void)data;
+    xSemaphoreGive(s_wifi_event_barrier);
+}
+
+/* Called only after hosted event producers have stopped. A queued marker
+ * acknowledges all earlier default-loop START/STOP handlers, unlike a delay. */
+static bool wifi_events_drained(void)
+{
+    if (!s_wifi_event_barrier) return false;
+    while (xSemaphoreTake(s_wifi_event_barrier, 0) == pdTRUE) {}
+    if (esp_event_post(P4_WIFI_RECOVERY_EVENT, 0, NULL, 0, pdMS_TO_TICKS(2000)) != ESP_OK)
+        return false;
+    return xSemaphoreTake(s_wifi_event_barrier, pdMS_TO_TICKS(3000)) == pdTRUE;
+}
+
+/* Keep the published STA handle stable: remote.c also uses it. Explicitly
+ * remove its lwIP registration after draining old events, even if it is DOWN.
+ * esp_hosted_deinit() alone does not balance esp_netif's START lifecycle. */
 static esp_err_t c6_hosted_reinit(void)
 {
-    esp_wifi_stop();
-    esp_hosted_deinit();
+    boot_status_write("RECOVER", "Restarting C6; draining events and stopping old network interface");
+    if (s_hosted_running) {
+        esp_err_t stopped = esp_wifi_stop();
+        esp_err_t deinit = esp_wifi_deinit();
+        ESP_LOGI(TAG, "C6 recovery: stop=%s wifi_deinit=%s",
+                 esp_err_to_name(stopped), esp_err_to_name(deinit));
+        esp_hosted_deinit();
+        s_hosted_running = false;
+    }
+    if (!wifi_events_drained()) {
+        /* Never create a new generation while old START events may remain. */
+        ESP_LOGE(TAG, "C6 recovery: event drain failed — not restarting transport");
+        return ESP_FAIL;
+    }
+    if (s_sta_netif) esp_netif_action_stop(s_sta_netif, WIFI_EVENT, WIFI_EVENT_STA_STOP, NULL);
+    if (s_ap_netif) esp_netif_action_stop(s_ap_netif, WIFI_EVENT, WIFI_EVENT_AP_STOP, NULL);
+    s_c6_reinit_req = false;
     vTaskDelay(pdMS_TO_TICKS(1000));
     if (esp_hosted_init() != ESP_OK) { ESP_LOGE(TAG, "reinit: esp_hosted_init FAILED"); return ESP_FAIL; }
+    s_hosted_running = true;
     if (esp_hosted_connect_to_slave() != ESP_OK) { ESP_LOGE(TAG, "reinit: connect_to_slave FAILED"); return ESP_FAIL; }
     vTaskDelay(pdMS_TO_TICKS(1000));
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     if (esp_wifi_init(&cfg) != ESP_OK) { ESP_LOGE(TAG, "reinit: esp_wifi_init FAILED"); return ESP_FAIL; }
     if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK) { ESP_LOGE(TAG, "reinit: set_mode FAILED"); return ESP_FAIL; }
     ESP_LOGI(TAG, "C6 re-init complete — re-driving STA");
+    boot_status_write("C6", "Recovery complete; retrying WiFi");
     return ESP_OK;
 }
 
@@ -396,11 +435,20 @@ static void wifi_event_cb(void *arg, esp_event_base_t base, int32_t id, void *da
         case WIFI_EVENT_STA_CONNECTED: {
             wifi_event_sta_connected_t *c = data;
             ESP_LOGI(TAG, "STA connected: %.*s", (int)c->ssid_len, c->ssid);
+            boot_status_write("WIFI", "Associated; waiting for DHCP address");
             break;
         }
         case WIFI_EVENT_STA_DISCONNECTED: {
             wifi_event_sta_disconnected_t *d = data;
-            ESP_LOGW(TAG, "STA disconnected: reason=%u (1=AUTH_EXPIRE 2=AUTH_LEAVING 3=DEAUTH 8=4WAY_HANDSHAKE_FAIL 20=NO_AP_FOUND 21=ASSOC_FAIL 22=ASSOC_RESP_TIMEOUT 23=NOT_AUTHED 26=4WAY_HANDSHAKE_FAIL 28=802_1X_AUTH_FAIL)", d->reason);
+            ESP_LOGW(TAG, "STA disconnected: reason=%u (%s)", d->reason,
+                     d->reason == WIFI_REASON_AUTH_FAIL ? "authentication rejected" :
+                     d->reason == WIFI_REASON_AUTH_EXPIRE ? "authentication expired" :
+                     d->reason == WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD ? "AP excluded by security threshold" :
+                     d->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ? "4-way handshake timed out" :
+                     d->reason == WIFI_REASON_NO_AP_FOUND ? "AP not found" : "see ESP-IDF wifi_err_reason_t");
+            boot_status_write("WARN", "WiFi disconnected: reason %u%s", d->reason,
+                              d->reason == WIFI_REASON_AUTH_EXPIRE ? " (authentication expired)" :
+                              d->reason == WIFI_REASON_AUTH_FAIL ? " (authentication rejected)" : "");
             xEventGroupSetBits(s_wifi_eg, BIT_STA_DISC);
             /* The C6 drops association after getting an IP (reason 203/211)
              * and sometimes wedges entirely. A plain esp_wifi_connect cannot
@@ -427,6 +475,7 @@ static void wifi_event_cb(void *arg, esp_event_base_t base, int32_t id, void *da
             char ip[16] = {0};
             esp_ip4addr_ntoa(&e->ip_info.ip, ip, sizeof(ip));
             ESP_LOGI(TAG, "STA IP: %s", ip);
+            boot_status_write("NETWORK", "DHCP address: %s", ip);
             xEventGroupSetBits(s_wifi_eg, BIT_GOT_IP);
             /* healthy link again — clear the wedge counter */
             s_sta_healthy();
@@ -897,6 +946,14 @@ static void boot_count_bump(void)
 
 /* GET /boot — reboot diagnostics: WHY this boot happened (reset_reason) and
  * how many consecutive boots (boot_count). Confirms the C6 crash-loop. */
+static esp_err_t boot_log_handler(httpd_req_t *req)
+{
+    static char text[BOOT_STATUS_TEXT_SIZE];
+    boot_status_snapshot(text, sizeof(text));
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    return httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t boot_diag_handler(httpd_req_t *req)
 {
     const esp_app_desc_t *ad = esp_app_get_description();
@@ -1065,7 +1122,7 @@ static esp_err_t start_portal(void)
     cfg.server_port      = 80;
     cfg.ctrl_port        = 32768;
     cfg.stack_size       = 8192;   /* /state + handlers use larger frames */
-    cfg.max_uri_handlers = 18;
+    cfg.max_uri_handlers = 19;
     cfg.lru_purge_enable = true;
     httpd_handle_t srv = NULL;
     if (httpd_start(&srv, &cfg) != ESP_OK) {
@@ -1097,6 +1154,7 @@ static esp_err_t start_portal(void)
     u.uri = "/reboot";     u.method = HTTP_GET; u.handler = reboot_handler;     httpd_register_uri_handler(srv, &u);
     memset(&u, 0, sizeof(u));
     u.uri = "/boot";       u.method = HTTP_GET; u.handler = boot_diag_handler;  httpd_register_uri_handler(srv, &u);
+    u.uri = "/bootlog";    u.method = HTTP_GET; u.handler = boot_log_handler;   httpd_register_uri_handler(srv, &u);
     memset(&u, 0, sizeof(u));
     u.uri = "/reload";     u.method = HTTP_GET; u.handler = web_reload_handler; httpd_register_uri_handler(srv, &u);
     memset(&u, 0, sizeof(u));
@@ -1135,18 +1193,21 @@ static esp_err_t bringup_softap(void)
     return ESP_OK;
 }
 
-/* --- STA (after config saved). Cycles auth modes across attempts:
- * WPA2-PSK -> WPA2/WPA3 transition -> WPA3-SAE. reason=15 (4-way handshake
- * timeout) is the classic signature of a WPA3-SAE AP hit with WPA2-PSK. */
-static const wifi_auth_mode_t s_auth_cycle[] =
-    { WIFI_AUTH_WPA2_PSK, WIFI_AUTH_WPA2_WPA3_PSK, WIFI_AUTH_WPA3_PSK };
+/* STA retries keep WPA2 as the minimum accepted security. Raising the
+ * threshold to WPA3 does not negotiate a different authentication method:
+ * it excludes a WPA2-only AP and creates misleading reason=211 failures. */
 
 /* Diagnostic: active-scan all 2.4G channels and dump every AP the C6 sees.
  * Run once (attempt 0) so the console tells us whether the target SSID is
  * present, on what channel, and with what security — the key to distinguishing
  * "AP not visible / wrong band" from "wrong key". */
+static wifi_ap_record_t s_target_aps[16];
+static uint16_t s_target_ap_count;
+
 static void sta_scan_dump(const char *target)
 {
+    s_target_ap_count = 0;
+    boot_status_write("WIFI", "Scanning for %.32s", target);
     wifi_scan_config_t sc = {0};
     sc.show_hidden = true;
     sc.scan_type   = WIFI_SCAN_TYPE_ACTIVE;
@@ -1165,9 +1226,11 @@ static void sta_scan_dump(const char *target)
     ESP_LOGI(TAG, "SCAN: %u APs visible (target '%s')", num, target);
     for (uint16_t i = 0; i < num; i++) {
         const wifi_ap_record_t *ap = &recs[i];
-        ESP_LOGI(TAG, "  [%02u] ch=%u rssi=%d auth=%u ssid='%s'",
+        ESP_LOGI(TAG, "  [%02u] ch=%u rssi=%d auth=%u ssid='%s' bssid=" MACSTR,
                  i, ap->primary, (int)ap->rssi, (int)ap->authmode,
-                 (const char *)ap->ssid);
+                 (const char *)ap->ssid, MAC2STR(ap->bssid));
+        if (strcmp((const char *)ap->ssid, target) == 0 && s_target_ap_count < 16)
+            s_target_aps[s_target_ap_count++] = *ap;
     }
     heap_caps_free(recs);
     recs = NULL;
@@ -1182,11 +1245,9 @@ static esp_err_t bringup_sta(int attempt)
     len = sizeof(pass);          nvs_get_str(h, "pass", pass, &len);
     nvs_close(h);
     if (!ssid[0]) return ESP_ERR_NOT_FOUND;
-    if (attempt == 0) sta_scan_dump(ssid);
-
-    wifi_auth_mode_t am = s_auth_cycle[attempt % 3];
-    ESP_LOGI(TAG, "STA attempt %d/3 to '%s' auth=%d (1=WPA2 5=WPA2+WPA3 7=WPA3)",
-             attempt + 1, ssid, (int)am);
+    ESP_LOGI(TAG, "STA attempt %d/3 to '%s' (minimum security WPA2)",
+             attempt + 1, ssid);
+    boot_status_write("WIFI", "Joining %.32s (attempt %d/3, minimum WPA2)", ssid, attempt + 1);
 
     esp_wifi_stop();
     /* Netif + wifi driver are already up (initialised once in c6_wifi_task).
@@ -1200,18 +1261,43 @@ static esp_err_t bringup_sta(int attempt)
     wifi_config_t sta = {0};
     strlcpy((char *)sta.sta.ssid, ssid, sizeof(sta.sta.ssid));
     strlcpy((char *)sta.sta.password, pass, sizeof(sta.sta.password));
-    sta.sta.threshold.authmode = am; /* scan threshold = the mode this attempt targets */
-    /* WPA3-SAE mandates PMF; declare capability in the sta config. */
-    if (am >= WIFI_AUTH_WPA2_WPA3_PSK) {
-        sta.sta.pmf_cfg.capable = 1;
-        sta.sta.pmf_cfg.required = 0;
-    }
+    sta.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    sta.sta.pmf_cfg.capable = 1;
+    sta.sta.pmf_cfg.required = 0;
 
-    esp_wifi_set_config(WIFI_IF_STA, &sta);
-    if (esp_wifi_start() != ESP_OK) return ESP_FAIL;
+    /* The P4's NVS is authoritative. Avoid stale co-processor flash config. */
+    if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK) return ESP_FAIL;
+    if (esp_wifi_set_config(WIFI_IF_STA, &sta) != ESP_OK) return ESP_FAIL;
+    /* Clear BEFORE start: RPC can deliver STA_START before start returns. */
     xEventGroupClearBits(s_wifi_eg, BIT_STA_START | BIT_GOT_IP | BIT_STA_DISC);
-    vTaskDelay(pdMS_TO_TICKS(500));
-    esp_wifi_connect();
+    if (esp_wifi_start() != ESP_OK) return ESP_FAIL;
+    uint32_t started = xEventGroupWaitBits(s_wifi_eg, BIT_STA_START,
+                                         false, false, pdMS_TO_TICKS(5000));
+    if (!(started & BIT_STA_START)) return ESP_ERR_TIMEOUT;
+    /* Scanning a stopped driver returned WIFI_NOT_STARTED (12290), not a wedge. */
+    if (attempt == 0) sta_scan_dump(ssid);
+    /* On a multi-AP SSID, do not hammer one rejecting BSSID forever. */
+    if (s_target_ap_count) {
+        static unsigned ap_choice;
+        const wifi_ap_record_t *ap = &s_target_aps[ap_choice++ % s_target_ap_count];
+        sta.sta.bssid_set = true;
+        memcpy(sta.sta.bssid, ap->bssid, sizeof(sta.sta.bssid));
+        sta.sta.channel = ap->primary;
+        ESP_LOGI(TAG, "STA selected AP " MACSTR " ch=%u rssi=%d",
+                 MAC2STR(ap->bssid), ap->primary, ap->rssi);
+        boot_status_write("WIFI", "AP " MACSTR " channel %u, signal %d dBm", MAC2STR(ap->bssid), ap->primary, ap->rssi);
+        if (esp_wifi_set_config(WIFI_IF_STA, &sta) != ESP_OK) return ESP_FAIL;
+    }
+    wifi_config_t effective = {0};
+    if (esp_wifi_get_config(WIFI_IF_STA, &effective) != ESP_OK ||
+        memcmp(effective.sta.ssid, sta.sta.ssid, sizeof(sta.sta.ssid)) != 0 ||
+        memcmp(effective.sta.password, sta.sta.password, sizeof(sta.sta.password)) != 0) {
+        ESP_LOGE(TAG, "C6 config readback differs from saved WiFi settings");
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "C6 config readback matches saved WiFi settings (values not logged)");
+    xEventGroupClearBits(s_wifi_eg, BIT_GOT_IP | BIT_STA_DISC);
+    if (esp_wifi_connect() != ESP_OK) return ESP_FAIL;
     uint32_t bits = xEventGroupWaitBits(s_wifi_eg, BIT_GOT_IP | BIT_STA_DISC,
                                         false, false, pdMS_TO_TICKS(30000));
     if (bits & BIT_GOT_IP) return ESP_OK;
@@ -1300,12 +1386,15 @@ static bool c6_reinit_or_reboot(int ctx)
 static void c6_wifi_task(void *arg)
 {
     ESP_LOGI(TAG, "C6 WiFi task starting (esp_hosted over SDIO, C6 target)");
+    boot_status_write("C6", "Starting WiFi co-processor over SDIO");
 
     if (esp_hosted_init() != ESP_OK) {
         ESP_LOGE(TAG, "esp_hosted_init FAILED — display keeps cycling, no WiFi");
+        boot_status_write("ERROR", "C6 hosted initialization failed; WiFi unavailable");
         return;
     }
     if (esp_hosted_connect_to_slave() != ESP_OK) {
+        boot_status_write("ERROR", "C6 not reachable over SDIO; check co-processor/power");
         ESP_LOGE(TAG, "connect_to_slave FAILED — C6 not reachable over SDIO (blank/wrong fw?). "
                       "Display keeps cycling; recheck C6 power/SDIO.");
         return;
@@ -1337,6 +1426,7 @@ static void c6_wifi_task(void *arg)
         ESP_LOGI(TAG, "reconnected to C6 after OTA");
     } else {
         ESP_LOGI(TAG, "C6 firmware OK — no recovery needed");
+        boot_status_write("C6", "Firmware %u.%u.%u ready", (unsigned)ver.major1, (unsigned)ver.minor1, (unsigned)ver.patch1);
     }
 
     /* WiFi stack (proxied to the C6 over SDIO via esp_wifi_remote). */
@@ -1344,12 +1434,20 @@ static void c6_wifi_task(void *arg)
     s_c6_mutex = xSemaphoreCreateMutex();
     esp_netif_init();
     esp_event_loop_create_default();
+    s_wifi_event_barrier = xSemaphoreCreateBinary();
+    if (!s_wifi_event_barrier ||
+        esp_event_handler_register(P4_WIFI_RECOVERY_EVENT, 0, wifi_event_barrier_cb, NULL) != ESP_OK) {
+        ESP_LOGE(TAG, "WiFi recovery barrier allocation/registration failed");
+        vTaskDelete(NULL);
+        return;
+    }
     esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_cb, NULL);
     esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, wifi_event_cb, NULL);
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     if (esp_wifi_init(&cfg) != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_init FAILED (esp_wifi_remote/hosted)");
+        boot_status_write("ERROR", "WiFi driver initialization failed");
         return;
     }
 
@@ -1440,6 +1538,7 @@ static void c6_wifi_task(void *arg)
     } else {
         if (bringup_softap() == ESP_OK) {
             ESP_LOGI(TAG, "SoftAP 'p4browser' UP — connect a phone to 192.168.4.1 to configure");
+            boot_status_write("CONFIG", "No saved WiFi: join p4browser; configure at 192.168.4.1");
             ESP_LOGI(TAG, "  (or http://192.168.4.1/) and submit your network");
         }
     }
@@ -1464,6 +1563,8 @@ void app_main(void)
      * remotely at GET /boot. A boot_count > 1 right after a dashboard update
      * is the C6 crash-loop signature. */
     boot_count_bump();
+    boot_status_write("BOOT", "Boot #%u; reset: %s", (unsigned)s_boot_count, reset_reason_str((int)esp_reset_reason()));
+    boot_status_write("MEMORY", "PSRAM ready: %u KiB free", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
     ESP_LOGW(TAG, "boot #%u, reset_reason=%s", s_boot_count,
              reset_reason_str((int)esp_reset_reason()));
 
@@ -1481,6 +1582,8 @@ void app_main(void)
         ESP_LOGE(TAG, "init_lcd FAILED — holding (no crash loop)");
         for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
     }
+
+    boot_status_write("DISPLAY", "LCD initialized; landscape 1280x800");
 
     /* C6 WiFi + portal in its own task (keeps the display responsive). */
     xTaskCreatePinnedToCore(c6_wifi_task, "c6wifi", 16384, NULL, 5, NULL, 0);

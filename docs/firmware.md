@@ -12,8 +12,9 @@ GSL3680 touch driver — see `main/idf_component.yml` and `dependencies.lock`.
 | `main/p4_jc8012.c` + `jc8012_base_seq.*` | Board bring-up: regulator/panel init sequence (the proven DSI path — **do not modify** once the panel works) |
 | `main/browser.c` | LVGL display port (flush callback with rotation), local text-mode browser, boot screen, title/status bar, local-UI-active gating, 3 s long-press gesture |
 | `main/remote.c` | Remote render client: WebSocket client, HW JPEG decode, RGB888→RGB565 + rotate, frame presentation, touch task + `touch_to_page()`, NVS renderer endpoint, reconnect watchdog |
-| `main/settings.c` / `settings.h` | Config screen (landscape 1280×800 layout): Wi-Fi, renderer host/port/URL, brightness slider, 4 action buttons, LVGL keyboard |
+| `main/settings.c` / `settings.h` | Config screen (landscape 1280×800 layout): Wi-Fi, renderer host/port/URL, brightness slider, 5 action buttons, LVGL keyboard |
 | `main/c6_fw_2_12_12.bin` | ESP32-C6 Wi-Fi firmware, embedded via `EMBED_FILES` |
+| `main/boot_status.c` / `boot_status.h` | Timestamped, bounded boot-history buffer shared by the console and `/bootlog` |
 
 ## Display init
 
@@ -73,14 +74,58 @@ Two hard-won rules:
   be flushed (`esp_cache_msync`) before DMA2D reads it, or the panel shows
   stale/garbage.
 
+## Boot console and video handoff
+
+The LCD presents a terminal-like boot console in **logical landscape 1280×800**
+coordinates: one flex column containing a header, 28 rolling monospace rows,
+and a footer with a **Configuration** button. That button remains available
+before video handoff, including when incoming JPEGs fail to decode. It opens
+manual settings through one guarded worker task; late/duplicate clicks cannot
+reopen settings after video takes over. Settings opened manually remain open
+when the stream returns. The Unscii16 font is enabled by `CONFIG_LV_FONT_UNSCII_16=y` in
+`sdkconfig.defaults`. Independent title/body centre offsets are deliberately
+not used: those were the source of the overlapping splash.
+
+Milestones report the reset reason, PSRAM, display/touch initialization, C6
+firmware, Wi-Fi scan and selected AP/channel/signal, authentication failures,
+DHCP address, renderer connection/retries, and the first decoded JPEG. Events
+recorded before the display is ready appear once LVGL starts. ROM/bootloader
+output before the application runs still requires the serial console.
+
+`boot_status_write()` formats a bounded ASCII line; a short critical section
+protects the rolling buffer. Only the LVGL task updates the screen label, and
+only when the history generation changes. These are explicit milestones, **not
+a mirror of arbitrary driver logs**; passwords, tokens and credential URLs
+must never be passed to the logger.
+
+Frame-buffer allocation does **not** hide the console. After the first JPEG
+successfully decodes into the separate RGB888 buffer, `present_frame()` calls
+`remote_ui_ready()` under the LVGL lock **before** converting into the displayed
+framebuffer. This hides the entire console, gates LVGL writes and freezes the
+boot history. Until that handoff, the remote touch task stands down so LVGL is
+the only touch-controller reader.
+
+The existing no-stream watchdog opens configuration after approximately 30 s
+from remote initialization; a received frame lets that watchdog close the
+configuration it opened. The first successfully decoded frame then starts
+video. Manual configuration screens are not automatically dismissed.
+
+`GET /bootlog` returns the most recent 28 milestone lines for the **current
+boot**, including after video starts. It is an in-memory history, not a
+persistent crash log. `GET /boot` reports the persisted total boot counter and
+reset reason; compare counter deltas rather than treating a large total as
+evidence of an active reboot loop.
+
 ## Local mode (text browser)
 
-`browser.c` implements a minimal text browser for local use: `GET /url?u=...`
-on the board queues a navigation; `browser_task` (core 1) fetches with
-`esp_http_client` (built-in root CA), converts HTML → plain text, and
-publishes to the LVGL task under the LVGL mutex (LVGL is not thread-safe).
-The phone is the keyboard. This mode also provides the boot screen and the
-title/status overlay bar in remote mode.
+`browser.c` retains the legacy text-fetch path: `GET /url?u=...` queues a
+navigation; `browser_task` (core 1) fetches with `esp_http_client` (built-in
+root CA), converts HTML → plain text, and publishes text under the LVGL mutex.
+The current remote-render firmware keeps those legacy text labels hidden;
+`/url` is **not** a supported way to replace the boot console or navigate the
+remote dashboard. Use the renderer control server's `/nav` or its pinned URL
+for remote navigation. Reintroducing a standalone local text-browser mode
+would require its own visible layout and explicit mode switching.
 
 ## Config screen & gesture
 
@@ -90,9 +135,9 @@ title/status overlay bar in remote mode.
   LVGL indev events are suppressed in remote mode.
 - **Layout (landscape 1280×800):** title at top; a 1240×504 content box in
   three columns — Wi-Fi (SSID/password), Renderer (host/port/dashboard URL),
-  Display (brightness slider); a wide LVGL keyboard; and four bottom buttons
-  (Back / Save&apply / Reboot / Factory), each 290×80, evenly spaced
-  (x = 30/345/660/975), 60 px above the bottom edge.
+  Display (brightness slider); a wide LVGL keyboard; and five bottom buttons
+  (Back / Save&apply / Reboot / Reload / Factory), each 232×80, 60 px above the
+  bottom edge. Reload refreshes the renderer without rebooting the board.
 - **Persistence:** all settings persist to NVS; Save&apply reboots the
   relevant subsystems (Wi-Fi reconnect / renderer endpoint hot-restart).
 - `/screen?cfg=1` opens the screen without the gesture (diagnostics).

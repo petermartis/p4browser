@@ -41,6 +41,7 @@
 #include "esp_lcd_gsl3680.h"
 #include "driver/jpeg_decode.h"
 #include "nvs.h"
+#include "boot_status.h"
 #include "settings.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
@@ -99,7 +100,9 @@ static void cfg_load(void)
 /* ---- wiring into browser.c (it owns the touch driver + the framebuffer) ---- */
 extern esp_lcd_touch_handle_t remote_touch_handle(void);   /* returns s_touch */
 extern void *remote_fb_addr(void);                          /* returns s_fb0 (uint8_t*) */
-extern void   remote_ui_ready(void);                        /* hide text UI (browser.c) */
+extern bool   remote_ui_ready(size_t jpeg_bytes);           /* false: settings owns display */
+extern bool   browser_lvgl_trylock(uint32_t ms);
+extern void   browser_lvgl_unlock(void);
 extern void   browser_indev_swallow_release(void);          /* (browser.c) drop the gesture-hold's release */
 
 /* ---- stats (reported in /state) ---- */
@@ -569,7 +572,15 @@ static void present_frame(const uint8_t *jpeg, size_t jlen)
     if (r != ESP_OK) {
         s_frames_failed++;
         snprintf(s_last_err, sizeof(s_last_err), "decode 0x%x", (unsigned)r);
+        boot_status_write("ERROR", "JPEG decode failed: 0x%x; waiting for next frame", (unsigned)r);
         return;
+    }
+    /* Keep the console visible through connection and JPEG decode. Only a
+     * successfully decoded frame may transfer framebuffer ownership to video. */
+    if (boot_status_active()) {
+        /* Settings may have opened during the hardware decode. The handoff
+         * rechecks ownership under LVGL's lock; never blit over a manual UI. */
+        if (!remote_ui_ready(jlen)) return;
     }
     s_frames_decoded++;
     s_last_frame_ms = esp_timer_get_time() / 1000;
@@ -675,6 +686,13 @@ static void cfg_open_worker(void *arg)
     vTaskDelete(NULL);
 }
 
+void remote_boot_config_manual(void)
+{
+    /* Caller holds LVGL's lock. A prior automatic screen may have been
+     * dismissed just before this manual open; it no longer owns this screen. */
+    s_boot_hint_open = false;
+}
+
 /* Boot watchdog. remote_ui_ready() gates the display black and remote_task then
  * retries ws_connect() forever — so if the renderer (or Wi-Fi) is down after a
  * NAS reboot, the user is stuck on a black screen with no way to fix it. This
@@ -692,7 +710,9 @@ static void boot_watchdog(void *arg)
         vTaskDelay(pdMS_TO_TICKS(1000));
         if (s_remote_stop) break;
         if (s_frames_rx > 0) {              /* stream proved alive (even while gated) → done */
+            if (!browser_lvgl_trylock(1500)) continue;
             if (s_boot_hint_open) { settings_close(); s_boot_hint_open = false; }
+            browser_lvgl_unlock();
             break;
         }
         int64_t since = esp_timer_get_time() / 1000 - s_boot_ref_ms;
@@ -703,10 +723,20 @@ static void boot_watchdog(void *arg)
             continue;                        /* still up, waiting for the renderer to return */
         }
         if (settings_active()) continue;     /* user opened it themselves — don't fight them */
+        /* Serialize the final check/open/ownership claim with the boot button
+         * worker. Otherwise a manual open here could be claimed by the
+         * watchdog and auto-closed when frames arrive. */
+        if (!browser_lvgl_trylock(1500)) continue;
+        if (settings_active()) {
+            browser_lvgl_unlock();
+            continue;
+        }
         ESP_LOGW(RTAG, "boot watchdog: no frame after %lld ms — opening config screen",
                  (long long)since);
+        boot_status_write("CONFIG", "No video after 30s; opening configuration");
         settings_open_boot();
-        s_boot_hint_open = true;
+        s_boot_hint_open = settings_active();
+        browser_lvgl_unlock();
     }
     ESP_LOGI(RTAG, "boot watchdog retiring (frames_rx=%d)", s_frames_rx);
     vTaskDelete(NULL);
@@ -714,6 +744,8 @@ static void boot_watchdog(void *arg)
 
 static void touch_poll(void)
 {
+    /* Before video handoff LVGL is the sole reader for the boot/settings UI. */
+    if (boot_status_active()) return;
     /* Settings screen up: LVGL's indev is the sole touch reader (the GSL3680
      * I2C read path is not mutex-serialized — two readers wedge the bus). */
     if (settings_active()) {
@@ -865,6 +897,7 @@ static void remote_task(void *arg)
     ESP_LOGI(RTAG, "DBG-RT: step4 s_fb0=%p", (void *)s_fb0);
     if (!s_fb0) {
         ESP_LOGE(RTAG, "no framebuffer — remote off");
+        boot_status_write("ERROR", "No display framebuffer; video unavailable");
         snprintf(s_last_err, sizeof(s_last_err), "no fb");
         s_remote_task_alive = false;
         return;
@@ -877,6 +910,7 @@ static void remote_task(void *arg)
     if (!s_jpeg_in || !s_rx) {
         ESP_LOGE(RTAG, "buffer alloc failed (j=%p r=%p)", (void *)s_jpeg_in, (void *)s_rx);
         snprintf(s_last_err, sizeof(s_last_err), "alloc");
+        boot_status_write("ERROR", "Video buffer allocation failed");
         s_remote_task_alive = false;
         return;
     }
@@ -886,10 +920,7 @@ static void remote_task(void *arg)
     ESP_LOGI(RTAG, "DBG-RT: step6 fb1=%p sz=%u", (void *)s_fb1, (unsigned)fb1_sz);
     ESP_LOGI(RTAG, "buffers ok fb=%p j=%p r=%p tmp=%p (tmpsz=%u) — switching UI",
              (void *)s_fb0, (void *)s_jpeg_in, (void *)s_rx, (void *)s_fb1, (unsigned)fb1_sz);
-    /* Switch the display over to remote mode: hide the text UI + gate LVGL. */
-    remote_ui_ready();
-    ESP_LOGI(RTAG, "DBG-RT: step7 remote_ui_ready done");
-    ESP_LOGI(RTAG, "remote UI active — waiting for renderer frames");
+    boot_status_write("RENDER", "Frame buffers ready; waiting for %s:%d", s_cfg_host, s_cfg_port);
 
     /* Start the boot watchdog clock at "remote mode active" and launch it. If
      * no frame lands within the grace window (renderer or Wi-Fi down), it shows
@@ -902,6 +933,7 @@ static void remote_task(void *arg)
     for (;;) {
         s_connect_attempts++;
         ESP_LOGI(RTAG, "connect attempt %d", s_connect_attempts);
+        boot_status_write("RENDER", "Connecting to %s:%d (attempt %d)", s_cfg_host, s_cfg_port, s_connect_attempts);
         if (s_connect_attempts == 2) {
             /* One-shot path probe (only on attempt 2, so it runs once per
              * session): can we even reach the NAS? 80 = portal (board's own
@@ -910,11 +942,13 @@ static void remote_task(void *arg)
         }
         if (ws_connect() != 0) {
             ESP_LOGW(RTAG, "connect failed: %s — retry in 3s", s_last_err);
+            boot_status_write("WARN", "Renderer: %s; retry in 3s", s_last_err);
             vTaskDelay(pdMS_TO_TICKS(3000));
             continue;
         }
         s_reconnects++;
         ESP_LOGI(RTAG, "connected (attempt %d)", s_connect_attempts);
+        boot_status_write("RENDER", "WebSocket connected; waiting for first JPEG");
         char conn[256];
         int cn = snprintf(conn, sizeof(conn),
             "{\"type\":\"connect\",\"url\":\"%s\",\"width\":%d,\"height\":%d,\"fps\":12,\"quality\":60,\"bw\":%d,\"bh\":%d}",

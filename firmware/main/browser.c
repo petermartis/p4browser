@@ -37,6 +37,7 @@
 #include "driver/gpio.h"
 #include "lvgl.h"
 #include "settings.h"
+#include "boot_status.h"
 
 static const char *BTAG = "browser";
 
@@ -71,6 +72,13 @@ static lv_obj_t           *s_title_lbl = NULL;
 static lv_obj_t           *s_url_lbl   = NULL;
 static lv_obj_t           *s_body      = NULL;   /* scroll container */
 static lv_obj_t           *s_body_lbl  = NULL;   /* text label inside container */
+static lv_obj_t           *s_boot_console = NULL;
+static lv_obj_t           *s_boot_log_label = NULL;
+static char                s_boot_text[BOOT_STATUS_TEXT_SIZE];
+static uint32_t            s_boot_generation = UINT32_MAX;
+/* Atomic because a timed-out worker must release the guard without LVGL.
+ * Use a native word for the ESP32-P4's atomic exchange. */
+static uint32_t            s_boot_config_pending = 0;
 static SemaphoreHandle_t   s_lvgl_lock = NULL;
 static char                s_ip[32] = {0};
 static bool                s_ui_ready = false;
@@ -84,6 +92,7 @@ static volatile bool s_remote_ui_active = false;
 
 /* remote.c */
 extern void remote_diag(char *buf, size_t len, size_t *o);
+extern void remote_boot_config_manual(void); /* called under the LVGL lock */
 
 /* ---- nav queue ---- */
 typedef struct {
@@ -677,6 +686,14 @@ static void lvgl_task(void *arg)
     uint32_t t = 0;
     for (;;) {
         xSemaphoreTake(s_lvgl_lock, portMAX_DELAY);
+        if (s_boot_log_label && boot_status_active() && !settings_active()) {
+            uint32_t generation = boot_status_snapshot(s_boot_text, sizeof(s_boot_text));
+            if (generation != s_boot_generation) {
+                lv_label_set_text(s_boot_log_label, s_boot_text);
+                s_boot_generation = generation;
+                s_new_frame = 1;
+            }
+        }
         t = lv_timer_handler();
         xSemaphoreGive(s_lvgl_lock);
         if (t < LVGL_TASK_DELAY_MIN_MS) t = LVGL_TASK_DELAY_MIN_MS;
@@ -748,67 +765,131 @@ static void on_pressed(lv_event_t *e)
     }
 }
 
+/* Called only while holding s_lvgl_lock: a queued click must not reopen
+ * settings after either the watchdog or the first decoded frame took over. */
+static bool boot_config_available(void)
+{
+    return boot_status_active() && !s_remote_ui_active && !settings_active() &&
+           s_boot_console && !lv_obj_has_flag(s_boot_console, LV_OBJ_FLAG_HIDDEN) &&
+           lv_screen_active() == lv_obj_get_screen(s_boot_console);
+}
+
+static void boot_config_worker(void *arg)
+{
+    (void)arg;
+    if (browser_lvgl_trylock(1500)) {
+        /* Keep the guard and settings_open in one critical section. Its
+         * re-entrant path uses this lock; remote_ui_ready cannot slip between
+         * the availability check and the manual screen becoming active. */
+        if (boot_config_available()) {
+            remote_boot_config_manual();
+            settings_open();
+        }
+        browser_lvgl_unlock();
+    }
+    __atomic_store_n(&s_boot_config_pending, false, __ATOMIC_RELEASE);
+    vTaskDelete(NULL);
+}
+
+static void on_boot_config(lv_event_t *e)
+{
+    (void)e;
+    /* LVGL already holds its mutex here. Never build settings on this stack. */
+    if (!boot_config_available() ||
+        __atomic_exchange_n(&s_boot_config_pending, true, __ATOMIC_ACQ_REL)) return;
+    if (xTaskCreate(boot_config_worker, "bootcfg", 12288, NULL, 5, NULL) != pdPASS) {
+        __atomic_store_n(&s_boot_config_pending, false, __ATOMIC_RELEASE);
+        ESP_LOGW(BTAG, "Unable to create boot configuration worker; tap to retry");
+    }
+}
+
 static void build_ui(void)
 {
     lv_obj_t *scr = lv_screen_active();
     lv_obj_set_style_bg_color(scr, lv_color_hex(0x000000), LV_PART_MAIN);
     lv_obj_set_style_text_color(scr, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
 
-    /* Boot/connect screen layout note: the panel is 800x1280 PORTRAIT, but the
-     * old landscape (1280-wide, top-left) positions made the title, url, body and
-     * touch labels stack on top of one another once the display driver rotated
-     * them — the "overlapping strings" the user saw. Everything visible here is
-     * now centre-aligned (orientation-robust) and the debug labels (url bar, tap
-     * counter, test button) start hidden. remote_ui_ready()/settings still hide
-     * all of this the moment video or the config screen takes over. */
+    lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* title bar */
+    /* Legacy text-browser objects remain available but never share the boot
+     * layout. The boot console is a single flex column in LOGICAL dimensions
+     * (1280x800 after LVGL rotation), not overlapping centre offsets. */
     s_title_lbl = lv_label_create(scr);
-    lv_obj_set_width(s_title_lbl, 720);
-    lv_label_set_long_mode(s_title_lbl, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_font(s_title_lbl, &lv_font_montserrat_40, LV_PART_MAIN);
-    lv_obj_set_style_text_align(s_title_lbl, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_align(s_title_lbl, LV_ALIGN_CENTER, 0, -70);
-    lv_obj_set_style_text_color(s_title_lbl, lv_color_hex(0x4FC3F7), LV_PART_MAIN);
-
-    /* url bar — debug only; hidden (kept for the legacy text-browser path) */
+    lv_obj_add_flag(s_title_lbl, LV_OBJ_FLAG_HIDDEN);
     s_url_lbl = lv_label_create(scr);
-    lv_obj_set_width(s_url_lbl, 720);
-    lv_label_set_long_mode(s_url_lbl, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_font(s_url_lbl, &lv_font_montserrat_16, LV_PART_MAIN);
-    lv_obj_set_style_text_align(s_url_lbl, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_align(s_url_lbl, LV_ALIGN_CENTER, 0, 150);
-    lv_obj_set_style_text_color(s_url_lbl, lv_color_hex(0x9E9E9E), LV_PART_MAIN);
     lv_obj_add_flag(s_url_lbl, LV_OBJ_FLAG_HIDDEN);
-
-    /* scrollable body container — centred block holding the status line */
     s_body = lv_obj_create(scr);
-    lv_obj_set_size(s_body, 760, 360);
-    lv_obj_align(s_body, LV_ALIGN_CENTER, 0, 40);
-    lv_obj_set_style_bg_color(s_body, lv_color_hex(0x000000), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(s_body, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_border_width(s_body, 0, LV_PART_MAIN);
-    lv_obj_set_style_radius(s_body, 0, LV_PART_MAIN);
-    lv_obj_set_scrollbar_mode(s_body, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_remove_flag(s_body, LV_OBJ_FLAG_SCROLLABLE);
-
-    /* text label inside the container */
+    lv_obj_add_flag(s_body, LV_OBJ_FLAG_HIDDEN);
     s_body_lbl = lv_label_create(s_body);
-    lv_obj_set_width(s_body_lbl, 720);
-    lv_label_set_long_mode(s_body_lbl, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_font(s_body_lbl, &lv_font_montserrat_24, LV_PART_MAIN);
-    lv_obj_set_style_text_align(s_body_lbl, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_align(s_body_lbl, LV_ALIGN_TOP_MID, 0, 10);
-    lv_obj_set_style_text_line_space(s_body_lbl, 10, LV_PART_MAIN);
 
-    /* Pre-remote boot status: shown for the few seconds while Wi-Fi comes up and
-     * buffers allocate, until remote_ui_ready() hides it. If no renderer frame
-     * ever lands, remote.c's boot watchdog opens the config screen with real
-     * instructions. */
-    lv_label_set_text(s_body_lbl,
-        "Connecting to Wi-Fi\nand the renderer…");
-    lv_label_set_text(s_title_lbl, "p4browser");
-    lv_label_set_text(s_url_lbl, "connecting");
+    s_boot_console = lv_obj_create(scr);
+    lv_obj_set_size(s_boot_console, lv_display_get_horizontal_resolution(s_disp),
+                    lv_display_get_vertical_resolution(s_disp));
+    lv_obj_set_pos(s_boot_console, 0, 0);
+    lv_obj_set_style_bg_color(s_boot_console, lv_color_hex(0x080C10), 0);
+    lv_obj_set_style_bg_opa(s_boot_console, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_boot_console, 0, 0);
+    lv_obj_set_style_radius(s_boot_console, 0, 0);
+    lv_obj_set_style_pad_all(s_boot_console, 24, 0);
+    lv_obj_set_style_pad_row(s_boot_console, 16, 0);
+    lv_obj_remove_flag(s_boot_console, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(s_boot_console, LV_FLEX_FLOW_COLUMN);
+
+    lv_obj_t *heading = lv_label_create(s_boot_console);
+    lv_label_set_text(heading, "p4browser | BOOT CONSOLE");
+    lv_obj_set_style_text_font(heading, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(heading, lv_color_hex(0x64D8FF), 0);
+
+    s_boot_log_label = lv_label_create(s_boot_console);
+    lv_obj_set_width(s_boot_log_label, LV_PCT(100));
+    lv_obj_set_flex_grow(s_boot_log_label, 1);
+    lv_label_set_long_mode(s_boot_log_label, LV_LABEL_LONG_MODE_CLIP);
+    lv_obj_set_style_text_font(s_boot_log_label, &lv_font_unscii_16, 0);
+    lv_obj_set_style_text_color(s_boot_log_label, lv_color_hex(0xB8E6BE), 0);
+    lv_obj_set_style_text_align(s_boot_log_label, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_style_text_line_space(s_boot_log_label, 6, 0);
+    s_boot_generation = boot_status_snapshot(s_boot_text, sizeof(s_boot_text));
+    lv_label_set_text(s_boot_log_label, s_boot_text);
+
+    lv_obj_t *footer = lv_obj_create(s_boot_console);
+    lv_obj_set_size(footer, LV_PCT(100), 48);
+    lv_obj_set_style_bg_opa(footer, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(footer, 0, 0);
+    lv_obj_set_style_pad_all(footer, 0, 0);
+    lv_obj_set_style_pad_column(footer, 16, 0);
+    lv_obj_remove_flag(footer, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(footer, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(footer, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *hint = lv_label_create(footer);
+    lv_obj_set_width(hint, 0);
+    lv_obj_set_flex_grow(hint, 1);
+    lv_label_set_text(hint, "Waiting for video. No stream after 30s: configuration opens. Boot history: /bootlog");
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(hint, lv_color_hex(0x8B99A6), 0);
+    lv_obj_t *config_btn = lv_button_create(footer);
+    lv_obj_set_size(config_btn, 220, 48);
+    lv_obj_add_event_cb(config_btn, on_boot_config, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *config_label = lv_label_create(config_btn);
+    lv_label_set_text(config_label, "Configuration");
+    lv_obj_set_style_text_font(config_label, &lv_font_montserrat_16, 0);
+    lv_obj_center(config_label);
+    lv_obj_update_layout(s_boot_console);
+    int required = BOOT_STATUS_ROWS * (lv_font_unscii_16.line_height + 6) - 6;
+    bool fits = lv_obj_get_height(s_boot_log_label) >= required &&
+                lv_obj_get_y(heading) + lv_obj_get_height(heading) <= lv_obj_get_y(s_boot_log_label) &&
+                lv_obj_get_y(s_boot_log_label) + lv_obj_get_height(s_boot_log_label) <= lv_obj_get_y(footer) &&
+                lv_obj_get_y(footer) + lv_obj_get_height(footer) <=
+                    lv_obj_get_height(s_boot_console) - 24 &&
+                lv_obj_get_y(hint) >= 0 &&
+                lv_obj_get_y(hint) + lv_obj_get_height(hint) <= lv_obj_get_height(footer) &&
+                lv_obj_get_x(hint) + lv_obj_get_width(hint) <= lv_obj_get_x(config_btn) &&
+                lv_obj_get_y(config_btn) >= 0 &&
+                lv_obj_get_y(config_btn) + lv_obj_get_height(config_btn) <= lv_obj_get_height(footer) &&
+                lv_obj_get_x(config_btn) + lv_obj_get_width(config_btn) <= lv_obj_get_width(footer);
+    boot_status_write(fits ? "DISPLAY" : "ERROR", "Console layout: %ldx%ld, %u rows, log area %ldpx (%s)",
+                      (long)lv_obj_get_width(s_boot_console), (long)lv_obj_get_height(s_boot_console),
+                      BOOT_STATUS_ROWS, (long)lv_obj_get_height(s_boot_log_label), fits ? "fits" : "clipped");
 
     /* On-screen touch indicator: a big label in a bottom strip showing the
      * running tap count + last touch coords. Debug only — starts hidden so it
@@ -1130,6 +1211,7 @@ esp_err_t browser_display_init(esp_lcd_panel_handle_t panel)
 
     build_ui();
     s_ui_ready = true;
+    boot_status_write("DISPLAY", "LVGL boot console ready");
 
     /* Grab the panel's single frame buffer (RGB565, 800x1280) so /state can
      * read back the pixels the DSI video path actually presents. With
@@ -1226,7 +1308,9 @@ static void touch_task(void *arg)
 {
     vTaskDelay(pdMS_TO_TICKS(200));
     ESP_LOGI(BTAG, "touch: task starting (core=%d)", (int)xPortGetCoreID());
+    boot_status_write("TOUCH", "Initializing GSL3680 touch controller");
     esp_err_t err = touch_init();
+    boot_status_write(err == ESP_OK ? "TOUCH" : "WARN", "Touch initialization: %s", esp_err_to_name(err));
     if (err == ESP_OK) {
         ESP_LOGI(BTAG, "touch: indev live — tap the screen (count via /state)");
 #if TOUCH_FINGER_MONITOR
@@ -1270,11 +1354,19 @@ void *remote_fb_addr(void)
 /* Called by remote.c once it owns the display. Hides the text UI + touch
  * overlay (the video is the whole screen now) and flips the gate so LVGL
  * flush + touch read stand down. Safe to call before s_ui_ready (no-op on
- * labels). */
-void remote_ui_ready(void)
+ * labels). Returns false if settings won ownership while JPEG was decoding;
+ * the presenter must discard that frame and retry after settings closes. */
+bool remote_ui_ready(size_t jpeg_bytes)
 {
     xSemaphoreTake(s_lvgl_lock, portMAX_DELAY);
+    if (settings_active()) {
+        xSemaphoreGive(s_lvgl_lock);
+        return false;
+    }
     s_remote_ui_active = true;
+    boot_status_write("VIDEO", "First JPEG decoded (%u bytes); starting dashboard", (unsigned)jpeg_bytes);
+    boot_status_finish();
+    if (s_boot_console) lv_obj_add_flag(s_boot_console, LV_OBJ_FLAG_HIDDEN);
     if (s_title_lbl) lv_obj_add_flag(s_title_lbl, LV_OBJ_FLAG_HIDDEN);
     if (s_url_lbl)   lv_obj_add_flag(s_url_lbl, LV_OBJ_FLAG_HIDDEN);
     if (s_body)      lv_obj_add_flag(s_body, LV_OBJ_FLAG_HIDDEN);
@@ -1285,6 +1377,7 @@ void remote_ui_ready(void)
     if (s_xhair)     lv_obj_add_flag(s_xhair, LV_OBJ_FLAG_HIDDEN);
     xSemaphoreGive(s_lvgl_lock);
     ESP_LOGI(BTAG, "remote UI active — text UI hidden, LVGL flush gated");
+    return true;
 }
 
 void browser_navigate(const char *url)
