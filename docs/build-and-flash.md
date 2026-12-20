@@ -1,5 +1,10 @@
 # Build & flash
 
+**Installing rather than developing?** Use the [complete-release deployment guide](deploy.md).
+The GitHub release ZIP includes every P4 first-flash image, a factory installer,
+and a Docker-ready renderer; no firmware compilation is needed. The remainder
+of this document covers building and advanced/manual deployment.
+
 ## Firmware
 
 ### Toolchain
@@ -39,7 +44,7 @@ esptool --chip esp32p4 -b 460800 --before default_reset --after hard_reset \
   0x10000 p4browser.bin
 ```
 
-(`tools/flash.sh` automates port detection on the Mac; `tools/macssh.py`
+(`tools/flash.sh SERIAL_PORT [BUILD_DIRECTORY]` performs a confirmed developer first flash; `tools/macssh.py`
 wraps `ssh`/`sftp` to the Mac with credentials from the environment —
 `MAC_SSH_HOST` / `MAC_SSH_USER` / `MAC_SSH_PASSWORD`.)
 

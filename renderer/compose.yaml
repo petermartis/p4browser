@@ -1,0 +1,20 @@
+services:
+  renderer:
+    build: .
+    restart: unless-stopped
+    init: true
+    shm_size: 256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "9100:9100"
+      - "5052:5052"
+    environment:
+      CHROME_PATH: /usr/bin/chromium
+      PIN_URL: ${DASHBOARD_URL:-https://example.com/}
+      RENDERER_CONTROL_PORT: "5052"
+      RENDERER_SCREENCAST: "0"
+      RENDERER_FPS: "8"
+      RENDERER_QUALITY: "70"

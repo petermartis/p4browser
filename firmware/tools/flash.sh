@@ -1,29 +1,27 @@
-#!/bin/bash
-# p4browser flash script — run ON THE MAC (or via ssh into the Mac).
-# Finds the ESP32-P4 USB serial port and flashes the app + bootloader + partitions.
-# Usage: ./flash.sh [port]
-set -e
-PORT="${1:-}"
-APP="/Users/Shared/p4browser/build"   # build dir copied from NAS; override via $APP
-B="build"
-if [ -n "$PORT" ]; then
-  :
-else
-  # Auto-detect: ESP32-P4 USB shows as a cu.usb* / tty.usb* device
-  PORT=$(ls /dev/cu.usb* /dev/cu.usbmodem* 2>/dev/null | head -1)
-  if [ -z "$PORT" ]; then
-    echo "No USB serial device found. Available:"
-    ls /dev/cu.* 2>/dev/null
-    exit 1
-  fi
+#!/bin/sh
+# Developer-only first flash from an ESP-IDF build. Prefer the release installer.
+# Usage: sh tools/flash.sh SERIAL_PORT [BUILD_DIRECTORY]
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    printf 'Usage: sh tools/flash.sh SERIAL_PORT [BUILD_DIRECTORY]\n' >&2
+    exit 2
 fi
-echo "Flashing to $PORT"
-# esptool with full image
-python3 -m esptool --chip esp32p4 -p "$PORT" -b 921600 \
-  --before default_reset --after hard_reset \
-  write_flash \
-  0x0 "$B/bootloader/bootloader.bin" \
-  0x8000 "$B/partition_table/partition-table.bin" \
-  0xf000 "$B/phy_init.bin" \
-  0x90000 "$B/p4browser.bin"
-echo "FLASH_DONE"
+PORT="$1"
+BUILD="${2:-$ROOT/build}"
+for FILE in bootloader/bootloader.bin partition_table/partition-table.bin ota_data_initial.bin p4browser.bin; do
+    if [ ! -f "$BUILD/$FILE" ]; then
+        printf 'Missing build artifact: %s\n' "$BUILD/$FILE" >&2
+        exit 1
+    fi
+done
+printf 'FIRST INSTALL: rewrites bootloader, partition table, OTA state and app.\nUse /ota for an existing installation. Type FLASH to continue: '
+read -r ANSWER
+[ "$ANSWER" = FLASH ] || exit 1
+exec python3 -m esptool --chip esp32p4 --port "$PORT" --baud 460800 \
+    --before default_reset --after hard_reset write_flash \
+    --flash_mode dio --flash_size 16MB --flash_freq 80m \
+    0x2000 "$BUILD/bootloader/bootloader.bin" \
+    0x8000 "$BUILD/partition_table/partition-table.bin" \
+    0xd000 "$BUILD/ota_data_initial.bin" \
+    0x10000 "$BUILD/p4browser.bin"

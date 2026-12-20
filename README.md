@@ -36,50 +36,41 @@ wall display.
 
 ## Quick start
 
-> **Updating an existing installation?** Download the latest
-> [`firmware/prebuilt/p4browser.bin`](firmware/prebuilt/p4browser.bin), verify it
-> against `firmware/prebuilt/SHA256`, then upload it over the LAN:
-> `curl --fail -X POST --data-binary @p4browser.bin http://<board>/ota`.
-> This is an **application-only** image, not a complete first-flash bundle.
-> A blank board also needs the bootloader, partition table and initial OTA data
-> produced by the build below. See [build & flash](docs/build-and-flash.md).
+**New board? Download the [complete installation ZIP from the latest release](https://github.com/petermartis/p4browser/releases/latest)**
+(`p4browser-jc8012p4a1-<version>.zip`, under Assets). It contains a merged factory
+image, all four individual P4 flash components, a checksum-verifying installer
+for macOS/Linux/Windows, and a Docker-ready renderer. **No ESP-IDF build required.**
 
-**Firmware** (build on any machine with ESP-IDF 5.5; this project was built
-on a Synology NAS):
+1. Extract the ZIP and connect the JC8012P4A1 using a USB data cable.
+2. In the extracted folder run `sh install.sh` (macOS/Linux) or
+   `.\install.cmd` (Windows). Python 3.9 or newer is required. The installer asks
+   before erasing the P4 and refuses ambiguous serial-port selection.
+3. Reuse an existing renderer, or set `DASHBOARD_URL` in the included
+   `renderer/.env` (copy `.env.example`) and run `docker compose up -d --build`
+   from that directory on your always-on renderer host.
+4. Tap **Configuration** on the board, enter Wi-Fi and the renderer host/port,
+   then save. No saved Wi-Fi? Join **p4browser** / **p4browser1** and open
+   **http://192.168.4.1** instead.
 
-```sh
-cd firmware
-idf.py set-target esp32p4
-idf.py build          # → build/p4browser.bin
-```
+**[Full first-install guide, prerequisites and safety notes →](docs/deploy.md)**
 
-Flash (USB serial port, e.g. the CH340 on a Mac):
+Factory installation **erases all P4 settings** and requires a working factory
+ESP-Hosted C6. This is board-specific, not an arbitrary ESP32 image. The renderer
+is required to display web pages. Container dashboard URLs must use a reachable
+LAN address, not the NAS's `127.0.0.1`. Keep board and renderer on a trusted LAN.
 
-```sh
-esptool --chip esp32p4 -b 460800 --before default_reset --after hard_reset \
-  write_flash --flash_mode dio --flash_size 16MB --flash_freq 80m \
-  0x2000 build/bootloader/bootloader.bin \
-  0x8000 build/partition_table/partition-table.bin \
-  0xd000 build/ota_data_initial.bin \
-  0x10000 build/p4browser.bin
-```
-
-**Renderer** (on the LAN machine, Node 22+ — a Synology NAS, a Raspberry Pi,
-or any always-on Linux box):
+**Updating an existing installation?** Use the separate application-only
+`p4browser.bin` release asset (also in [`firmware/prebuilt/`](firmware/prebuilt/)),
+verify its SHA-256, then upload it over the LAN:
 
 ```sh
-cd renderer
-npm install
-python3 fetch_chrome.py      # downloads chrome-headless-shell (skip on a Pi —
-                             # use the system Chromium; see docs/build-and-flash.md)
-node renderer.js             # or run as a systemd user service (NAS or Pi)
+curl --fail --max-time 300 -X POST --data-binary @p4browser.bin http://<board>/ota
 ```
 
-Point the renderer at your dashboard URL (`RENDERER_URL` / the `connect`
-message from the board) and open the board's config screen
-(3-second long-press) to set the renderer host/port and Wi-Fi.
+OTA preserves settings. **Never send `p4browser-factory.bin` to `/ota`.**
 
-Full instructions: [`docs/build-and-flash.md`](docs/build-and-flash.md).
+Developers: [build firmware from source](docs/build-and-flash.md) and
+[produce a complete release](docs/deploy.md#maintainers-produce-the-same-package-again).
 
 ## Reliability
 

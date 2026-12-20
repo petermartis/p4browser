@@ -1,0 +1,2 @@
+# Keep Windows launchers usable in downloaded source archives and checkouts.
+*.cmd text eol=crlf
