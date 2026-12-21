@@ -11,6 +11,27 @@ WebSocket and is injected into the page via Chrome DevTools Protocol, so the
 dashboard's own controls (switches, sliders, widgets) work directly on the
 wall display.
 
+## Installing on a new device? Start here
+
+**[Follow the step-by-step installation guide →](docs/deploy.md)**
+
+It explains exactly what to download, how to open a terminal, the commands for
+Windows/macOS/Linux, Wi-Fi setup, and what you should see at each step. No
+firmware compilation is needed. You need the matching Guition JC8012P4A1 and
+an always-on renderer computer/NAS; the flashing computer can be that same host.
+
+**[Download the complete installation ZIP from Releases →](https://github.com/petermartis/p4browser/releases/latest)**
+Choose `p4browser-jc8012p4a1-<version>.zip` under **Assets**, not "Source code"
+or the update-only `p4browser.bin`. Extract it and open **`START_HERE.md`**.
+Factory installation erases the P4's existing application/settings.
+
+> **Security status:** the current renderer dependencies have known audit
+> findings (10 high, 1 moderate). This documentation refresh does not fix them.
+> Use only for trusted-LAN evaluation; do not expose it to the Internet or
+> treat it as hardened production software. See the installation guide.
+
+## How it works
+
 ```
    ┌──────────── Renderer: NAS / Pi ─────────────┐        ┌────────────────────── Board ──────────────────────┐
    │  headless Chrome 1280×800                    │  WS    │  remote.c                                          │
@@ -34,43 +55,21 @@ wall display.
 | `renderer/` | Node.js renderer: `renderer.js` (capture/diff/send loop + CDP touch injection + plain-HTTP control server on :5052 for `/reload` `/nav` `/status`), `dashboard-server.js` (optional Homey API bridge for a simple toggle dashboard), `renderer_watchdog.py` (respawning supervisor), `systemd/` service templates for a NAS and a Raspberry Pi |
 | `docs/` | Architecture, firmware, renderer, build/flash, troubleshooting, and the original design documents |
 
-## Quick start
+## Installation and updates
 
-**New board? Download the [complete installation ZIP from the latest release](https://github.com/petermartis/p4browser/releases/latest)**
-(`p4browser-jc8012p4a1-<version>.zip`, under Assets). It contains a merged factory
-image, all four individual P4 flash components, a checksum-verifying installer
-for macOS/Linux/Windows, and a Docker-ready renderer. **No ESP-IDF build required.**
+For a **new device**, use the [beginner installation guide](docs/deploy.md).
+The complete release contains installers, all first-flash images and a
+Docker-ready renderer. The guide starts with a test page, then explains how
+to point the working display at your own dashboard. It also covers USB port
+selection, connection problems and the difference between the board and host.
 
-1. Extract the ZIP and connect the JC8012P4A1 using a USB data cable.
-2. In the extracted folder run `sh install.sh` (macOS/Linux) or
-   `.\install.cmd` (Windows). Python 3.9 or newer is required. The installer asks
-   before erasing the P4 and refuses ambiguous serial-port selection.
-3. Reuse an existing renderer, or set `DASHBOARD_URL` in the included
-   `renderer/.env` (copy `.env.example`) and run `docker compose up -d --build`
-   from that directory on your always-on renderer host.
-4. Tap **Configuration** on the board, enter Wi-Fi and the renderer host/port,
-   then save. No saved Wi-Fi? Join **p4browser** / **p4browser1** and open
-   **http://192.168.4.1** instead.
+For **an existing installation**, follow the guide's
+[OTA update instructions](docs/deploy.md#updating-an-existing-installation).
+OTA uses only `p4browser.bin` and preserves settings. Never send the factory
+image to `/ota`, or rerun the factory installer just to update the application.
 
-**[Full first-install guide, prerequisites and safety notes →](docs/deploy.md)**
-
-Factory installation **erases all P4 settings** and requires a working factory
-ESP-Hosted C6. This is board-specific, not an arbitrary ESP32 image. The renderer
-is required to display web pages. Container dashboard URLs must use a reachable
-LAN address, not the NAS's `127.0.0.1`. Keep board and renderer on a trusted LAN.
-
-**Updating an existing installation?** Use the separate application-only
-`p4browser.bin` release asset (also in [`firmware/prebuilt/`](firmware/prebuilt/)),
-verify its SHA-256, then upload it over the LAN:
-
-```sh
-curl --fail --max-time 300 -X POST --data-binary @p4browser.bin http://<board>/ota
-```
-
-OTA preserves settings. **Never send `p4browser-factory.bin` to `/ota`.**
-
-Developers: [build firmware from source](docs/build-and-flash.md) and
-[produce a complete release](docs/deploy.md#maintainers-produce-the-same-package-again).
+Developers: [build firmware from source](docs/build-and-flash.md) or
+[produce a complete release](docs/release-packaging.md).
 
 ## Reliability
 
@@ -100,6 +99,8 @@ rebooting underneath them:
 
 ## Documentation
 
+- **[Install on a new device](docs/deploy.md)** — beginner walkthrough for Windows, macOS and Linux; prerequisites, download, renderer, USB install, Wi-Fi and troubleshooting
+- [Package a release](docs/release-packaging.md) — maintainer-only checks and publication
 - [Architecture](docs/architecture.md) — the two rendering modes, the frame pipeline, the touch pipeline, latency budget
 - [Firmware](docs/firmware.md) — file-by-file tour, display/rotation, config screen & gestures, `/state` reference
 - [Renderer](docs/renderer.md) — capture loop, change-detection, animation guard & input bypass, self-heal, the plain-HTTP control server (`/reload` `/nav` `/status`), env vars
